@@ -1,0 +1,9 @@
+﻿target/
+dist/
+services.json
+*.pdb
+*.log
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
