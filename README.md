@@ -44,7 +44,7 @@ mvn -q dependency:build-classpath -Dmdep.outputFile=... -Dmdep.includeScope=runt
 java @java-args
 ```
 
-`@java-args` 包含 JVM 参数、完整 classpath、主类和程序参数，避免 Windows 命令行长度限制。
+`@java-args` 包含 JVM 参数、完整 classpath、主类和程序参数，避免 Windows 命令行长度限制。JDK 8 不支持这种参数文件语法，因此启动器会自动生成一个临时启动 JAR，把完整 classpath 写入 manifest 后通过 `java -jar` 启动，仍然兼容 JDK 8。
 
 如果项目包含 `mvnw.cmd`，会优先使用 Maven Wrapper。多模块项目会自动定位 reactor 根目录，并在启动前执行 `clean compile`，删除已从源码移除的旧 class 和资源，避免 Flyway 误执行残留迁移脚本；最新 `target/classes` 会放在 classpath 最前面，避免加载本地 Maven 仓库中的旧模块 jar。
 

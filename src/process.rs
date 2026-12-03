@@ -27,6 +27,8 @@ pub struct RunningProcess {
     script_path: Option<PathBuf>,
     classpath_path: Option<PathBuf>,
     argfile_path: Option<PathBuf>,
+    launcher_jar_path: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
 }
 
 impl RunningProcess {
@@ -48,6 +50,12 @@ impl Drop for RunningProcess {
             let _ = fs::remove_file(path);
         }
         if let Some(path) = &self.argfile_path {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = &self.launcher_jar_path {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = &self.manifest_path {
             let _ = fs::remove_file(path);
         }
     }
@@ -88,6 +96,8 @@ pub fn start_java_process(
     let script_path = temp_dir.join(format!("run-{service_id}-{unique}.ps1"));
     let classpath_path = temp_dir.join(format!("classpath-{service_id}-{unique}.txt"));
     let argfile_path = temp_dir.join(format!("java-{service_id}-{unique}.args"));
+    let launcher_jar_path = temp_dir.join(format!("java-launcher-{service_id}-{unique}.jar"));
+    let manifest_path = temp_dir.join(format!("java-manifest-{service_id}-{unique}.mf"));
     fs::write(&script_path, launch_script())
         .map_err(|error| format!("生成启动脚本失败：{error}"))?;
 
@@ -120,6 +130,8 @@ pub fn start_java_process(
         .stderr(Stdio::piped());
     command.env("MR_CP_FILE", &classpath_path);
     command.env("MR_ARGFILE", &argfile_path);
+    command.env("MR_LAUNCHER_JAR", &launcher_jar_path);
+    command.env("MR_MANIFEST_FILE", &manifest_path);
     command.env("MR_MAVEN", &maven);
     command.env("MR_MODULE_PATH", module_path);
     command.env("MR_MODULE_CLASSES", module_classes);
@@ -138,6 +150,8 @@ pub fn start_java_process(
             let _ = fs::remove_file(&script_path);
             let _ = fs::remove_file(&classpath_path);
             let _ = fs::remove_file(&argfile_path);
+            let _ = fs::remove_file(&launcher_jar_path);
+            let _ = fs::remove_file(&manifest_path);
             return Err(format!("启动 Java 进程失败：{error}"));
         }
     };
@@ -157,6 +171,8 @@ pub fn start_java_process(
         script_path: Some(script_path),
         classpath_path: Some(classpath_path),
         argfile_path: Some(argfile_path),
+        launcher_jar_path: Some(launcher_jar_path),
+        manifest_path: Some(manifest_path),
     })
 }
 
@@ -197,6 +213,8 @@ pub fn start_command_process(
         script_path: None,
         classpath_path: None,
         argfile_path: None,
+        launcher_jar_path: None,
+        manifest_path: None,
     })
 }
 pub fn stop_process_tree(pid: u32) -> Result<(), String> {
@@ -378,17 +396,52 @@ if (![string]::IsNullOrWhiteSpace($classpathText)) {
     $classpathParts += $classpathText
 }
 $classpath = ($classpathParts -join ';').Replace('\', '/')
-$argumentLines = New-Object 'System.Collections.Generic.List[string]'
-if (![string]::IsNullOrWhiteSpace($env:MR_VM_ARGS)) {
-    $argumentLines.Add($env:MR_VM_ARGS.Trim())
+function ConvertTo-ArgumentList([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        return @()
+    }
+
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    $current = New-Object Text.StringBuilder
+    $inQuotes = $false
+    $hasContent = $false
+    for ($index = 0; $index -lt $text.Length; $index++) {
+        $character = $text[$index]
+        if ($character -eq '"') {
+            $inQuotes = !$inQuotes
+            $hasContent = $true
+            continue
+        }
+        if (!$inQuotes -and [char]::IsWhiteSpace($character)) {
+            if ($hasContent) {
+                $result.Add($current.ToString())
+                [void]$current.Clear()
+                $hasContent = $false
+            }
+            continue
+        }
+        [void]$current.Append($character)
+        $hasContent = $true
+    }
+    if ($hasContent) {
+        $result.Add($current.ToString())
+    }
+    return @($result)
 }
-$argumentLines.Add('-cp')
-$argumentLines.Add('"' + $classpath + '"')
-$argumentLines.Add($env:MR_MAIN_CLASS)
-if (![string]::IsNullOrWhiteSpace($env:MR_PROGRAM_ARGS)) {
-    $argumentLines.Add($env:MR_PROGRAM_ARGS.Trim())
+
+function Add-ManifestHeader {
+    param(
+        [System.Collections.Generic.List[string]]$Lines,
+        [string]$Name,
+        [string]$Value
+    )
+    $line = "${Name}: $Value"
+    while ($line.Length -gt 70) {
+        $Lines.Add($line.Substring(0, 70))
+        $line = ' ' + $line.Substring(70)
+    }
+    $Lines.Add($line)
 }
-[IO.File]::WriteAllText($env:MR_ARGFILE, ($argumentLines -join [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
 
 $java = 'java'
 if ($env:JAVA_HOME) {
@@ -398,8 +451,80 @@ if ($env:JAVA_HOME) {
     }
 }
 
+$versionText = (& $java -version 2>&1 | Out-String)
+$javaMajor = 8
+if ($versionText -match 'version "1\.(\d+)') {
+    $javaMajor = [int]$Matches[1]
+} elseif ($versionText -match 'version "(\d+)') {
+    $javaMajor = [int]$Matches[1]
+}
+
+$vmArgs = @(ConvertTo-ArgumentList $env:MR_VM_ARGS)
+$programArgs = @(ConvertTo-ArgumentList $env:MR_PROGRAM_ARGS)
+
 Write-Output "[ProjectRunner] Starting Java main class $env:MR_MAIN_CLASS..."
-& $java "@$env:MR_ARGFILE"
+if ($javaMajor -lt 9) {
+    Write-Output "[ProjectRunner] JDK $javaMajor detected; creating classpath launcher jar..."
+
+    $classpathEntries = @()
+    foreach ($entry in ($classpath -split ';')) {
+        $entry = $entry.Trim()
+        if ([string]::IsNullOrWhiteSpace($entry)) {
+            continue
+        }
+        $fullPath = [IO.Path]::GetFullPath($entry)
+        $uri = ([Uri]::new($fullPath)).AbsoluteUri
+        if (Test-Path -LiteralPath $fullPath -PathType Container) {
+            $uri = $uri.TrimEnd('/') + '/'
+        }
+        $classpathEntries += $uri
+    }
+
+    $manifestLines = New-Object 'System.Collections.Generic.List[string]'
+    $manifestLines.Add('Manifest-Version: 1.0')
+    Add-ManifestHeader $manifestLines 'Main-Class' $env:MR_MAIN_CLASS
+    Add-ManifestHeader $manifestLines 'Class-Path' ($classpathEntries -join ' ')
+    [IO.File]::WriteAllText(
+        $env:MR_MANIFEST_FILE,
+        (($manifestLines -join "`r`n") + "`r`n"),
+        (New-Object Text.UTF8Encoding($false))
+    )
+
+    $jar = 'jar'
+    $javaDirectory = Split-Path -Parent $java
+    if ($javaDirectory) {
+        $jarCandidate = Join-Path $javaDirectory 'jar.exe'
+        if (Test-Path -LiteralPath $jarCandidate) {
+            $jar = $jarCandidate
+        }
+    }
+    & $jar cfm $env:MR_LAUNCHER_JAR $env:MR_MANIFEST_FILE
+    $exitCode = $LASTEXITCODE
+    if ($null -eq $exitCode -or $exitCode -ne 0) {
+        if ($null -eq $exitCode) { $exitCode = 1 }
+        [Console]::Error.WriteLine('[ProjectRunner] Launcher jar creation failed.')
+        exit $exitCode
+    }
+
+    & $java @vmArgs -jar $env:MR_LAUNCHER_JAR @programArgs
+} else {
+    $argumentLines = New-Object 'System.Collections.Generic.List[string]'
+    if (![string]::IsNullOrWhiteSpace($env:MR_VM_ARGS)) {
+        $argumentLines.Add($env:MR_VM_ARGS.Trim())
+    }
+    $argumentLines.Add('-cp')
+    $argumentLines.Add('"' + $classpath + '"')
+    $argumentLines.Add($env:MR_MAIN_CLASS)
+    if (![string]::IsNullOrWhiteSpace($env:MR_PROGRAM_ARGS)) {
+        $argumentLines.Add($env:MR_PROGRAM_ARGS.Trim())
+    }
+    [IO.File]::WriteAllText(
+        $env:MR_ARGFILE,
+        ($argumentLines -join [Environment]::NewLine),
+        (New-Object Text.UTF8Encoding($false))
+    )
+    & $java "@$env:MR_ARGFILE"
+}
 $exitCode = $LASTEXITCODE
 if ($null -eq $exitCode) { $exitCode = 1 }
 exit $exitCode
@@ -597,6 +722,8 @@ mod tests {
         assert!(script.contains("$env:MR_MODULE_CLASSES"));
         assert!(script.contains("$env:MR_ARGFILE"));
         assert!(script.contains("& $java \"@$env:MR_ARGFILE\""));
+        assert!(script.contains("ConvertTo-ArgumentList"));
+        assert!(script.contains("& $java @vmArgs -jar $env:MR_LAUNCHER_JAR @programArgs"));
         assert!(!script.contains("spring-boot:run"));
     }
 
