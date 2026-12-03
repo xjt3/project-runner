@@ -459,7 +459,11 @@ if ($versionText -match 'version "1\.(\d+)') {
     $javaMajor = [int]$Matches[1]
 }
 
-$vmArgs = @(ConvertTo-ArgumentList $env:MR_VM_ARGS)
+$vmArgsText = ([string]$env:MR_VM_ARGS).Trim()
+if ($vmArgsText -notmatch '(?i)-Dfile\.encoding(?:=|$)') {
+    $vmArgsText = ("-Dfile.encoding=UTF-8 " + $vmArgsText).Trim()
+}
+$vmArgs = @(ConvertTo-ArgumentList $vmArgsText)
 $programArgs = @(ConvertTo-ArgumentList $env:MR_PROGRAM_ARGS)
 
 Write-Output "[ProjectRunner] Starting Java main class $env:MR_MAIN_CLASS..."
@@ -509,8 +513,8 @@ if ($javaMajor -lt 9) {
     & $java @vmArgs -jar $env:MR_LAUNCHER_JAR @programArgs
 } else {
     $argumentLines = New-Object 'System.Collections.Generic.List[string]'
-    if (![string]::IsNullOrWhiteSpace($env:MR_VM_ARGS)) {
-        $argumentLines.Add($env:MR_VM_ARGS.Trim())
+    if (![string]::IsNullOrWhiteSpace($vmArgsText)) {
+        $argumentLines.Add($vmArgsText)
     }
     $argumentLines.Add('-cp')
     $argumentLines.Add('"' + $classpath + '"')
@@ -723,6 +727,7 @@ mod tests {
         assert!(script.contains("$env:MR_ARGFILE"));
         assert!(script.contains("& $java \"@$env:MR_ARGFILE\""));
         assert!(script.contains("ConvertTo-ArgumentList"));
+        assert!(script.contains("-Dfile.encoding=UTF-8"));
         assert!(script.contains("& $java @vmArgs -jar $env:MR_LAUNCHER_JAR @programArgs"));
         assert!(!script.contains("spring-boot:run"));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "project-runner"
-version = "0.19.8"
+version = "0.19.9"
 edition = "2021"
 description = "ProjectRunner - a focused Maven, Node.js, and Shell service launcher with live logs"
 license = "MIT"
